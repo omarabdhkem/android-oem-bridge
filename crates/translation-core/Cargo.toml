@@ -32,3 +32,7 @@ harness = false
 [[bench]]
 name = "baseline_arm64_decode"
 harness = false
+
+[[bench]]
+name = "algorithm_bench"
+harness = false
