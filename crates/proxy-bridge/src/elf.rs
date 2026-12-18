@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-/// ARM64 `e_machine`.
+/// ELF machine identifier for AArch64 (`EM_AARCH64`).
 pub const EM_AARCH64: u16 = 183;
-/// `ET_DYN`, the type of shared objects.
+/// ELF type for shared objects (`ET_DYN`).
 pub const ET_DYN: u16 = 3;
 
 const ELFCLASS64: u8 = 2;
@@ -45,34 +45,47 @@ const DT_SYMENT: i64 = 11;
 /// Upper bound for a mapped guest image. Loaded libraries are untrusted input.
 const MAX_IMAGE_SIZE: usize = 256 * 1024 * 1024;
 
+/// Errors returned while loading or inspecting a guest ELF image.
 #[derive(Debug, Error)]
 pub enum ElfError {
+    /// The ELF file could not be read from disk.
     #[error("failed to read {path}: {source}")]
     Io {
+        /// Path that failed to read.
         path: PathBuf,
+        /// Underlying I/O error.
         #[source]
         source: std::io::Error,
     },
+    /// The file is structurally invalid for the supported ELF subset.
     #[error("invalid ELF image: {0}")]
     Malformed(String),
+    /// The file is a valid ELF but outside the supported subset.
     #[error("unsupported ELF image: {0}")]
     Unsupported(String),
+    /// The requested symbol was not found in the dynamic symbol table.
     #[error("symbol `{0}` was not found")]
     SymbolNotFound(String),
+    /// The symbol exists but does not have a usable code size.
     #[error("symbol `{0}` has no usable code size")]
     SymbolWithoutCode(String),
 }
 
-/// One resolved function symbol.
+/// One resolved function symbol from the guest image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Symbol {
+    /// Symbol name as recorded in the dynamic string table.
     pub name: String,
-    /// Guest virtual address in the loaded image.
+    /// Absolute host-mapped address of the symbol in the loaded image.
     pub address: u64,
+    /// Symbol size in bytes, as recorded by ELF metadata.
     pub size: u64,
 }
 
 /// A loaded ARM64 shared object, owned by the bridge.
+///
+/// The image is mapped into ordinary anonymous memory (not executable). It is
+/// used as a source for symbol lookup and code bytes for translation.
 pub struct LoadedLibrary {
     image: Box<[u8]>,
     base: u64,
@@ -95,6 +108,11 @@ impl std::fmt::Debug for LoadedLibrary {
 
 impl LoadedLibrary {
     /// Read and map an ARM64 shared object from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfError`] when the file cannot be read or is not a supported
+    /// ARM64 shared object.
     pub fn load(path: &Path) -> Result<Self, ElfError> {
         let bytes = fs::read(path).map_err(|source| ElfError::Io {
             path: path.to_path_buf(),
@@ -104,6 +122,11 @@ impl LoadedLibrary {
     }
 
     /// Map an in-memory ARM64 shared object.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfError`] when the bytes are malformed or outside the
+    /// supported ARM64 shared-object subset.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ElfError> {
         let header = Header::parse(bytes)?;
 
@@ -271,12 +294,17 @@ impl LoadedLibrary {
         })
     }
 
-    /// Base address of the mapped image.
+    /// Base address of the mapped image in host memory.
     pub fn base(&self) -> u64 {
         self.base
     }
 
     /// Look up an exported function symbol by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfError::SymbolNotFound`] when no matching defined dynamic
+    /// symbol exists.
     pub fn symbol(&self, name: &str) -> Result<Symbol, ElfError> {
         for index in 0..self.symbol_count {
             let entry = self.symbol_table + index * SYMBOL_ENTRY_LEN;
@@ -311,7 +339,12 @@ impl LoadedLibrary {
         Err(ElfError::SymbolNotFound(name.to_owned()))
     }
 
-    /// The ARM64 code bytes of a resolved symbol.
+    /// Return the ARM64 code bytes for a resolved symbol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ElfError`] when the symbol has no usable size or its range is
+    /// outside the loaded image.
     pub fn code_for(&self, symbol: &Symbol) -> Result<&[u8], ElfError> {
         if symbol.size == 0 {
             return Err(ElfError::SymbolWithoutCode(symbol.name.clone()));

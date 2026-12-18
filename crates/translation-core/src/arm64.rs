@@ -22,10 +22,39 @@ pub const SUPPORTED_REGISTER_COUNT: u8 = 8;
 /// A decoded instruction from the supported subset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arm64Instruction {
-    Add { rd: u8, rn: u8, rm: u8 },
-    Sub { rd: u8, rn: u8, rm: u8 },
-    MovRegister { rd: u8, rm: u8 },
-    MovImmediate { rd: u8, immediate: u64 },
+    /// `ADD Xd, Xn, Xm` (64-bit, shifted register, no flags).
+    Add {
+        /// Destination register (`Xd`).
+        rd: u8,
+        /// First source register (`Xn`).
+        rn: u8,
+        /// Second source register (`Xm`).
+        rm: u8,
+    },
+    /// `SUB Xd, Xn, Xm` (64-bit, shifted register, no flags).
+    Sub {
+        /// Destination register (`Xd`).
+        rd: u8,
+        /// First source register (`Xn`).
+        rn: u8,
+        /// Second source register (`Xm`).
+        rm: u8,
+    },
+    /// `MOV Xd, Xm` alias (`ORR Xd, XZR, Xm`).
+    MovRegister {
+        /// Destination register (`Xd`).
+        rd: u8,
+        /// Source register (`Xm`).
+        rm: u8,
+    },
+    /// `MOVZ Xd, #imm16` (logical shift left 0).
+    MovImmediate {
+        /// Destination register (`Xd`).
+        rd: u8,
+        /// Zero-extended 16-bit immediate value.
+        immediate: u64,
+    },
+    /// `RET X30`.
     Return,
 }
 

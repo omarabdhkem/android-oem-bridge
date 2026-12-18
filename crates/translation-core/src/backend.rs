@@ -33,14 +33,17 @@ pub struct TranslatedBlock {
 }
 
 impl TranslatedBlock {
+    /// Wrap raw translated x86_64 bytes.
     pub fn new(code: Vec<u8>) -> Self {
         Self { code }
     }
 
+    /// Borrow the translated machine code bytes.
     pub fn code(&self) -> &[u8] {
         &self.code
     }
 
+    /// Consume the block and return the owned machine code bytes.
     pub fn into_code(self) -> Vec<u8> {
         self.code
     }
@@ -66,6 +69,7 @@ pub trait TranslationBackend: Send + Sync {
 pub struct ReferenceBackend;
 
 impl ReferenceBackend {
+    /// Create a reference backend.
     pub fn new() -> Self {
         Self
     }
@@ -142,6 +146,9 @@ pub const MAX_TRANSLATED_LEN: usize = 1 << 20;
 type AdapterFn = unsafe extern "C" fn(*const u8, usize, u64, *mut u8, usize, *mut usize) -> i32;
 
 /// A backend loaded from an external shared library through `libloading`.
+///
+/// The backend is selected explicitly via [`BACKEND_ENV_VAR`] or discovered
+/// from [`DEFAULT_BACKEND_CANDIDATES`]. It must export [`ADAPTER_SYMBOL_NAME`].
 pub struct DynamicBackend {
     name: String,
     adapter: AdapterFn,

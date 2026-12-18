@@ -1,9 +1,14 @@
+//! x86 SIMD-accelerated copy and CRC-32C primitives with portable fallbacks.
+
 use thiserror::Error;
 
+/// Error returned when a copy destination is smaller than the source.
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("destination has {destination_len} bytes but source has {source_len}")]
 pub struct CopyError {
+    /// Number of bytes available in the destination buffer.
     pub destination_len: usize,
+    /// Number of bytes required from the source buffer.
     pub source_len: usize,
 }
 

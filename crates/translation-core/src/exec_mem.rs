@@ -45,10 +45,12 @@ impl WritableCode {
         Ok(Self { mapping })
     }
 
+    /// Size of the writable mapping in bytes.
     pub fn len(&self) -> usize {
         self.mapping.len
     }
 
+    /// Returns `true` when the mapping length is zero.
     pub fn is_empty(&self) -> bool {
         self.mapping.len == 0
     }
@@ -96,10 +98,13 @@ impl ExecutableCode {
         self.mapping.ptr.as_ptr()
     }
 
+    /// Size of the writable mapping in bytes.
+    /// Size of the sealed executable mapping in bytes.
     pub fn len(&self) -> usize {
         self.mapping.len
     }
 
+    /// Returns `true` when the mapping length is zero.
     pub fn is_empty(&self) -> bool {
         self.mapping.len == 0
     }

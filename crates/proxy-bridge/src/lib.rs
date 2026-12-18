@@ -8,6 +8,8 @@
 //!
 //! Building the crate produces the cdylib artifact `libproxy_bridge.so`.
 
+#![warn(missing_docs)]
+
 use std::ffi::{c_char, c_int};
 
 pub mod abi;
@@ -16,15 +18,20 @@ pub mod native_bridge;
 
 static BACKEND: &[u8] = b"berberis/digitalis\0";
 
-/// A host-provided callback with C ABI: it receives a `u64` argument and
-/// returns an `i64`.
+/// Host-provided callback signature used by the legacy `oem_bridge_*` prototype.
+///
+/// The callback receives a `u64` argument and returns an `i64`.
 pub type HostCall = unsafe extern "C" fn(u64) -> i64;
 
+/// Return the ABI version of the legacy `oem_bridge_*` prototype.
 #[unsafe(no_mangle)]
 pub extern "C" fn oem_bridge_abi_version() -> u32 {
     1
 }
 
+/// Return the backend identifier expected by bridge contract tests.
+///
+/// The returned pointer is NUL-terminated and valid for the process lifetime.
 #[unsafe(no_mangle)]
 pub extern "C" fn oem_bridge_backend_name() -> *const c_char {
     // `BACKEND` is a valid static byte string with a NUL terminator, so
@@ -33,6 +40,12 @@ pub extern "C" fn oem_bridge_backend_name() -> *const c_char {
     BACKEND.as_ptr().cast()
 }
 
+/// Call a host callback if one was supplied, otherwise return `-1`.
+///
+/// # Safety
+///
+/// `callback`, when provided, must be a valid function pointer that is safe to
+/// call with the given `argument` under the C ABI.
 #[unsafe(no_mangle)]
 pub extern "C" fn oem_bridge_call_i64(callback: Option<HostCall>, argument: u64) -> i64 {
     match callback {
@@ -47,6 +60,7 @@ pub extern "C" fn oem_bridge_call_i64(callback: Option<HostCall>, argument: u64)
     }
 }
 
+/// Report a fixed bridge status (`0`) for contract tests.
 #[unsafe(no_mangle)]
 pub extern "C" fn oem_bridge_status() -> c_int {
     0

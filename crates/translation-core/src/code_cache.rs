@@ -1,3 +1,7 @@
+//! Persistent translated-code cache keyed by ELF digest and backend identity.
+//!
+//! Cache entries are validated before bytes are exposed as translated code.
+
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -12,14 +16,17 @@ const MAGIC: &[u8; 8] = b"OEMTC001";
 const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 116;
 
+/// SHA-256 digest of an input ELF image, used as a cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ElfDigest([u8; 32]);
 
 impl ElfDigest {
+    /// Compute the digest of raw ELF bytes.
     pub fn from_elf(elf: &[u8]) -> Self {
         Self(Sha256::digest(elf).into())
     }
 
+    /// Return the raw 32-byte digest.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
@@ -35,20 +42,33 @@ impl ElfDigest {
     }
 }
 
+/// Errors returned by [`CodeCache`] operations.
 #[derive(Debug, Error)]
 pub enum CacheError {
+    /// An I/O error occurred while reading or writing a cache entry.
     #[error("failed to access translation cache entry {path}: {source}")]
     Io {
+        /// Path of the cache entry involved in the operation.
         path: PathBuf,
+        /// Underlying I/O error.
         #[source]
         source: io::Error,
     },
+    /// A cache entry exists but is malformed, mismatched, or unsafe to use.
     #[error("invalid translation cache entry {path}: {reason}")]
-    Corrupt { path: PathBuf, reason: &'static str },
+    Corrupt {
+        /// Path of the corrupt cache entry.
+        path: PathBuf,
+        /// Human-readable corruption reason.
+        reason: &'static str,
+    },
+    /// The caller attempted to cache an empty translated payload.
     #[error("translated code payload must not be empty")]
     EmptyPayload,
+    /// The payload size cannot be represented on this platform.
     #[error("translated code payload is too large for this platform")]
     PayloadTooLarge,
+    /// A concurrent writer created an entry that could not be observed afterward.
     #[error("translation cache entry disappeared during concurrent insertion")]
     EntryDisappeared,
 }
@@ -63,6 +83,10 @@ pub struct CodeCache {
 }
 
 impl CodeCache {
+    /// Create a cache rooted at `root` for a specific backend identity.
+    ///
+    /// The `backend_id` is hashed into cache entry names/headers to prevent
+    /// mixing outputs from incompatible translator builds.
     pub fn new(root: impl Into<PathBuf>, backend_id: &str) -> Self {
         Self {
             root: root.into(),
@@ -234,12 +258,16 @@ impl CodeCache {
 }
 
 /// A validated, read-only mapping of translated code.
+///
+/// The mapping is backed by anonymous memory populated from a verified cache
+/// entry; callers only see the translated payload bytes.
 pub struct MappedCode {
     mapping: MmapMut,
     payload_range: Range<usize>,
 }
 
 impl MappedCode {
+    /// Return the validated translated payload bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.mapping[self.payload_range.clone()]
     }
