@@ -6,12 +6,14 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build:
-    name: Build x86_64 Linux release
+  package:
+    name: Build and package x86_64 Linux release
     runs-on: ubuntu-latest
+    env:
+      TARGET: x86_64-unknown-linux-gnu
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -24,9 +26,92 @@ jobs:
       - name: Build workspace
         run: cargo build --workspace --release --target x86_64-unknown-linux-gnu
 
-      - name: Upload release outputs
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ github.ref_name }}-x86_64-unknown-linux-gnu
-          if-no-files-found: error
-          path: target/x86_64-unknown-linux-gnu/release/libproxy_bridge.so
+      - name: Resolve tag name
+        run: echo "TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+
+      - name: Package runtime binary bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/runtime/android-oem-bridge-${TAG}-x86_64-linux"
+          mkdir -p "$STAGE"
+          cp "target/${TARGET}/release/libproxy_bridge.so" "$STAGE/"
+          cp README.md "$STAGE/"
+          cp LICENSE "$STAGE/"
+          (
+            cd "$STAGE"
+            sha256sum libproxy_bridge.so README.md LICENSE > SHA256SUMS.txt
+          )
+          mkdir -p dist/out
+          tar -C dist/runtime -czf "dist/out/android-oem-bridge-${TAG}-x86_64-linux.tar.gz" "android-oem-bridge-${TAG}-x86_64-linux"
+          (
+            cd dist/runtime
+            zip -qr "../out/android-oem-bridge-${TAG}-x86_64-linux.zip" "android-oem-bridge-${TAG}-x86_64-linux"
+          )
+
+      - name: Package clean source bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/src/android-oem-bridge-${TAG}-src-clean"
+          mkdir -p "$STAGE"
+          cp -R crates "$STAGE/crates"
+          cp Cargo.toml Cargo.lock Makefile "$STAGE/"
+          cp -R docs "$STAGE/docs"
+          cp README.md LICENSE "$STAGE/"
+          # Ensure no internal agent/dev folders leak into the bundle.
+          rm -rf "$STAGE/.github" "$STAGE/.opencode" "$STAGE/.devcontainer"
+          rm -f "$STAGE/AGENTS.md" "$STAGE/CLAUDE.md" "$STAGE/.gitattributes" "$STAGE/.gitignore"
+          (
+            cd "$STAGE"
+            # Checksums for source bundle contents (excluding the checksum file itself).
+            find . -type f ! -name SHA256SUMS.txt | sort | xargs sha256sum > SHA256SUMS.txt
+          )
+          mkdir -p dist/out
+          tar -C dist/src -czf "dist/out/android-oem-bridge-${TAG}-src-clean.tar.gz" "android-oem-bridge-${TAG}-src-clean"
+
+      - name: Verify bundle contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== runtime tar =="
+          tar -tzf "dist/out/android-oem-bridge-${TAG}-x86_64-linux.tar.gz" | sort
+          echo "== runtime zip =="
+          unzip -Z1 "dist/out/android-oem-bridge-${TAG}-x86_64-linux.zip" | sort
+          echo "== src tar =="
+          tar -tzf "dist/out/android-oem-bridge-${TAG}-src-clean.tar.gz" | sort
+
+          # Runtime bundle must contain only the 4 allowed files.
+          RT=$(tar -tzf "dist/out/android-oem-bridge-${TAG}-x86_64-linux.tar.gz" | sed 's#^[^/]*/##' | grep -v '/$' | sort)
+          printf '%s\n' "$RT" > /tmp/runtime.txt
+          printf '%s\n' "LICENSE" "README.md" "SHA256SUMS.txt" "libproxy_bridge.so" | sort > /tmp/runtime.expected
+          diff -u /tmp/runtime.expected /tmp/runtime.txt
+
+          # Source bundle must not contain internal agent/dev files.
+          SRC=$(tar -tzf "dist/out/android-oem-bridge-${TAG}-src-clean.tar.gz" | sed 's#^[^/]*/##')
+          echo "$SRC" | grep -v '/$' | sort > /tmp/src.txt
+          for forbidden in ".github/" ".opencode/" ".devcontainer/" "AGENTS.md" "CLAUDE.md" ".gitattributes" ".gitignore"; do
+            if echo "$SRC" | grep -q "$forbidden"; then
+              echo "Forbidden path found in source bundle: $forbidden" >&2
+              exit 1
+            fi
+          done
+          for required in "crates/" "Cargo.toml" "Cargo.lock" "Makefile" "docs/" "README.md" "LICENSE" "SHA256SUMS.txt"; do
+            if ! echo "$SRC" | grep -q "$required"; then
+              echo "Required path missing from source bundle: $required" >&2
+              exit 1
+            fi
+          done
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" \
+            "dist/out/android-oem-bridge-${TAG}-x86_64-linux.tar.gz" \
+            "dist/out/android-oem-bridge-${TAG}-x86_64-linux.zip" \
+            "dist/out/android-oem-bridge-${TAG}-src-clean.tar.gz" \
+            --clobber
