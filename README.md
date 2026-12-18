@@ -7,14 +7,14 @@
 [![Rust 2024](https://img.shields.io/badge/Rust-2024%20edition-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![C11 ABI shim](https://img.shields.io/badge/C-11%20ABI%20shim-blue?style=for-the-badge&logo=c)](crates/proxy-bridge/src/itf/native_bridge_itf.c)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue?style=for-the-badge)](LICENSE)
-[![Release: v0.3.0-alpha](https://img.shields.io/badge/release-v0.3.0--alpha-yellow?style=for-the-badge)](#release-status-v030-alpha)
+[![Milestone: v0.4.0-alpha](https://img.shields.io/badge/milestone-v0.4.0--alpha-yellow?style=for-the-badge)](#release-status-v040-alpha)
 [![ARM64 -> x86_64](https://img.shields.io/badge/ARM64-%E2%86%92%20x86__64-informational?style=for-the-badge)](#architecture)
 
-[Overview](#overview) · [Implemented](#what-is-implemented-in-v030-alpha) · [Boundaries](#current-boundaries-not-implemented) · [Architecture](#architecture) · [Quick start](#quick-start) · [Testing](#testing-and-benchmarks) · [Credits](#credits--upstream) · [بالعربية](#نظرة-عامة-بالعربية)
+[Overview](#overview) · [Implemented](#what-is-implemented-in-v040-alpha) · [Boundaries](#current-boundaries-not-implemented) · [Architecture](#architecture) · [Quick start](#quick-start) · [Testing](#testing-and-benchmarks) · [Credits](#credits--upstream) · [بالعربية](#نظرة-عامة-بالعربية)
 
 </div>
 
-## Release status: `v0.3.0-alpha`
+## Milestone status: `v0.4.0-alpha`
 
 `android-oem-bridge` is a **core translation engine foundation**, not a
 full-system emulator and not a complete ARMv8/v9 JIT. This release proves that
@@ -23,8 +23,8 @@ an ARM64 shared object can be loaded through the official
 x86_64 host, and that the resulting trampoline executes with the expected
 result.
 
-The release label `v0.3.0-alpha` is the project milestone name; the crate
-versions in `Cargo.toml` are tracked separately.
+`v0.4.0-alpha` is the project milestone name; crate versions in
+`Cargo.toml` are tracked separately.
 
 ## Overview
 
@@ -42,7 +42,7 @@ systems through Android's standard `NativeBridge` interface. The project is
 independent: it is not a fork of Berberis or Digitalis, and it does not build,
 link, or integrate their code.
 
-## What is implemented in `v0.3.0-alpha`
+## What is implemented in `v0.4.0-alpha`
 
 ### `crates/proxy-bridge` — `NativeBridgeItf` ABI adapter
 
@@ -72,16 +72,25 @@ The exact ABI table, lifecycle, ownership, and non-goals are specified in
 
 - A pluggable `TranslationBackend` trait (`name`, `translate`) consumed by
   the NativeBridge callbacks.
-- `ReferenceBackend`, a deterministic correctness oracle that decodes and
-  lowers a documented minimal subset of 64-bit ARM64 integer instructions:
-  `ADD`, `SUB`, `MOV` (register), `MOVZ #imm16`, and `RET X30`, using only
-  registers `X0..X7`.
-- `DynamicBackend`, which delegates through `libloading` to an external
-  backend when one is present. It probes `libberberis_arm64.so`,
-  `libdigitalis_arm64.so`, and `libdigitalis.so` (or an explicit
-  `OEM_TRANSLATION_BACKEND` path) and requires the documented adapter symbol
-  `oem_translate_function_v1`. **No upstream Berberis or Digitalis library is
-  bundled or integrated**; the adapter is a documented integration seam.
+- A reference ARM64 executor for `ADD`, `SUB`, `MOV`, `MOVZ`, `CMP`,
+  `B`, `B.cond` (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`), `CBZ`, `CBNZ`,
+  `BL`, `RET`, 64-bit `LDR`/`STR`, `STP`/`LDP`, `AND`, `ORR`, `EOR`,
+  and immediate/variable `LSL` and `LSR` plus immediate `ASR`.
+- Per-call NZCV flags, internal subroutine links, and a one-million-step
+  hard execution ceiling prevent non-terminating code from running forever.
+- Bounds-checked guest virtual memory made of non-overlapping regions and a
+  private stack. Loads and stores use Rust slice bounds checks; guest integer
+  addresses are never dereferenced as host pointers.
+- A System V AMD64 trampoline marshals up to six host integer arguments into
+  guest `X0..X5`, initializes `X6..X30` and the stack explicitly, and returns
+  guest `X0` in `RAX`. `X29`/`X30` are supported for stack-frame saves and
+  link-register handling.
+- `HybridBackend` runs the built-in reference subset first and delegates
+  rejected instructions through the adapter when a compatible library is
+  present. It probes `libberberis_arm64.so`, `libdigitalis_arm64.so`, and
+  `libdigitalis.so` (or an explicit `OEM_TRANSLATION_BACKEND` path).
+  **No upstream Berberis or Digitalis library is bundled or integrated**;
+  their actual projects do not currently export this adapter.
 - W^X executable code memory: anonymous `mmap` as read/write, then
   `mprotect` to read/execute. The type system prevents a mapping from being
   writable and executable at the same time.
@@ -92,11 +101,10 @@ The exact ABI table, lifecycle, ownership, and non-goals are specified in
 
 ### Verification evidence
 
-- `cargo test --workspace` includes unit tests for the backend, decoder,
-  W^X transitions, cache integrity, and primitives, plus an end-to-end test
-  that builds a synthetic ARM64 shared object in memory, loads it through the
-  exported `NativeBridgeItf`, translates `add(x0, x1)`, executes the
-  x86_64 trampoline, and asserts exact results (including `20 + 22 == 42`).
+- `cargo test --workspace` includes decoder/executor budget and memory tests,
+  plus end-to-end synthetic ELF64/AArch64 payloads for iterative Fibonacci,
+  array summation, bitwise hash mixing, stack-frame saves, nested `BL`/`RET`,
+  bounded `LDR`/`STR`, and six-argument ABI calls through `NativeBridgeItf`.
 - Criterion benchmarks and archived GitHub Actions reports live on the
   `testing` branch (see [Testing and benchmarks](#testing-and-benchmarks)).
 
@@ -104,12 +112,12 @@ The exact ABI table, lifecycle, ownership, and non-goals are specified in
 
 These are explicit non-goals of this release, not hidden gaps:
 
-- **Not a full-system emulator and not a complete ARMv8/v9 JIT.** Only the
-  instruction forms listed above are translated, with no flags, shifts,
-  conditional branches, loads/stores, NEON/SVE, system instructions, or
-  exception handling.
-- **Partial instruction coverage.** Full A64 coverage, SIMD translation, and
-  the wider register file remain future milestones.
+- **Not a full-system emulator and not a complete ARMv8/v9 JIT.** The listed
+  integer/control-flow subset is interpreted; it does not cover all A64,
+  SIMD/NEON/SVE, system instructions, exceptions, or relocations.
+- **Limited register and addressing forms.** The reference decoder supports
+  `X0..X7`, `X29`, `X30`, and SP only for the documented forms. It is not a
+  general-purpose ARM64 runtime.
 - **No memory-model validation.** There are no litmus tests for ARM64/x86_64
   memory ordering; the translated subset has no atomics or shared memory
   semantics to exercise yet.
@@ -119,8 +127,9 @@ These are explicit non-goals of this release, not hidden gaps:
 - **No namespace isolation, relocations, dependency resolution, TLS,
   constructors, or JNI support.** The loader rejects these explicitly where
   relevant.
-- **No production security boundary.** The bridge is a correctness-first
-  proof of concept, not a sandbox between guest and host.
+- **No production security boundary.** The virtual-memory interpreter is
+  bounds checked, but the project is not a complete sandbox between guest
+  and host; external backend code is trusted native code.
 - **No external backend integration.** Berberis/Digitalis are referenced
   upstreams only; the adapter ABI is not exported by the real projects today.
 - **No persistent cache in the trampoline path yet.** The SHA-256 code cache
@@ -138,7 +147,7 @@ graph LR
     ITF --> FFI["Rust FFI + W^X Exec Memory<br/>libproxy_bridge.so"]
     FFI --> TB["TranslationBackend<br/>trait"]
     TB --> DIG["External adapter<br/>Digitalis / Berberis<br/>(not bundled)"]
-    TB --> REF["Reference translator<br/>ADD · SUB · MOV · MOVZ · RET"]
+    TB --> REF["Reference executor<br/>integer · control flow<br/>memory · stack · bitwise"]
     FFI -.-> CACHE["SHA-256<br/>persistent code cache"]
 ```
 
@@ -235,7 +244,7 @@ Android (OEM) بأنظمة المضيف `x86_64` عبر واجهة `NativeBridge
 يحوّل تعليمات ARM64 إلى `x86_64`، ويقدّم الواجهة الرسمية `NativeBridgeItf`
 حتى يتمكن وقت تشغيل Android من تحميل المكتبة الأصلية واستدعاء دوالها.
 
-**ما تقدّمه النسخة `v0.3.0-alpha`:**
+**ما تقدّمه النسخة `v0.4.0-alpha`:**
 
 - واجهة `NativeBridgeItf` مبنية بشيم C11 بعقد معلن للإصدار 3، مع تخطيط بنية
   متوافق مع تعريف الإصدار 6، وتوجيه الاستدعاءات (`initialize`,
@@ -244,10 +253,15 @@ Android (OEM) بأنظمة المضيف `x86_64` عبر واجهة `NativeBridge
 - محمّل صغير لصور ELF64 من نوع `ET_DYN` بمعمارية `EM_AARCH64` يعالج مقاطع
   `PT_LOAD` والرموز الديناميكية، مع معاملة الصورة الأصلية كبيانات غير قابلة
   للتنفيذ.
-- واجهة `TranslationBackend` قابلة للتوصيل، ومترجم مرجعي حتمي لمجموعة محدودة
-  وموثّقة من تعليمات ARM64 (`ADD`, `SUB`, `MOV`, `MOVZ`, `RET X30`) باستخدام
-  السجلات `X0..X7` فقط، مع دعم تفويض خارجي عبر محوّل `oem_translate_function_v1`
-  (لا تُضمَّن مكتبات Berberis/Digitalis في المستودع).
+- تنفيذ مرجعي آمن لمجموعة ARM64 تشمل الفروع الشرطية والحلقات و`CMP` و`NZCV`
+  و`BL`، وعمليات الذاكرة/المكدس `LDR` و`STR` و`STP` و`LDP`، وعمليات البت
+  والإزاحات؛ مع حد صارم قدره مليون خطوة وذاكرة ضيف افتراضية محدودة.
+- جسر ABI يمرّر حتى ستة معاملات System V AMD64 إلى `X0..X5` ويعيد `X0`
+  عبر `RAX`. اختبار الطرف إلى الطرف يشغّل ELF64/AArch64 لخوارزميات Fibonacci
+  وجمع مصفوفة وخلط بتّي، ويحفظ إطار المكدس ويختبر استدعاء `BL`.
+- `HybridBackend` يجرب المجموعة المرجعية أولًا ويفوّض التعليمات غير المدعومة
+  إلى محوّل خارجي عند توفره. لا تُضمَّن مكتبات Berberis/Digitalis ولا تُبنى
+  ضمن المستودع.
 - ذاكرة تنفيذية بتقييد `W^X`: تخصيص `mmap` قابل للكتابة ثم `mprotect` للتنفيذ.
 - كاش دائم بمسارات SHA-256 لبصمة ELF، وبدائل أولية للنسخ وCRC-32C مع تسريع
   AVX2/SSE4.2 يتم اختياره وقت التشغيل.
@@ -256,7 +270,8 @@ Android (OEM) بأنظمة المضيف `x86_64` عبر واجهة `NativeBridge
   النتائج الدقيقة.
 
 **الحدود الحالية:** هذه ليست محاكيًا كاملًا للنظام ولا مترجمًا JIT كاملًا
-لمعمارية ARMv8/v9. لا توجد بعد تغطية كاملة للتعليمات، ولا اختبارات litmus
+لمعمارية ARMv8/v9. التغطية جزئية والمجموعة الجديدة تُنفَّذ بمفسّر مرجعي؛ لا
+توجد تغطية كاملة للتعليمات، ولا اختبارات litmus
 لنموذج الذاكرة، ولا إقلاع كامل لواجهة OEM عبر ART، ولا تكامل فعلي مع
 Berberis/Digitalis، ولا عزل مساحات أسماء أو دعم relocations أو JNI، ولا حدود
 أمنية إنتاجية. تغطية التعليمات الحالية جزئية وتقتصر على المجموعة الموثّقة.

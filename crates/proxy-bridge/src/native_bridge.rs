@@ -23,9 +23,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
-use translation_core::backend::BACKEND_ENV_VAR;
 use translation_core::{
-    DynamicBackend, ExecutableCode, ReferenceBackend, TranslationBackend, TranslationRequest,
+    ExecutableCode, ExecutionPlan, HybridBackend, TranslationBackend, TranslationRequest,
 };
 
 use crate::abi::{
@@ -48,6 +47,7 @@ struct BridgeState {
     trampolines: HashMap<(usize, String), usize>,
     // Sealed code is kept for the process lifetime; see the module docs.
     executable: Vec<ExecutableCode>,
+    execution_plans: Vec<std::sync::Arc<ExecutionPlan>>,
 }
 
 impl BridgeState {
@@ -56,6 +56,7 @@ impl BridgeState {
             libraries: HashMap::new(),
             trampolines: HashMap::new(),
             executable: Vec::new(),
+            execution_plans: Vec::new(),
         }
     }
 }
@@ -66,7 +67,7 @@ fn state() -> MutexGuard<'static, BridgeState> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn set_last_error(message: impl AsRef<str>) {
+pub(crate) fn set_last_error(message: impl AsRef<str>) {
     let bytes: Vec<u8> = message.as_ref().bytes().filter(|&byte| byte != 0).collect();
     let message = if bytes.is_empty() {
         CString::new("unknown error").expect("literal without NUL")
@@ -106,14 +107,7 @@ fn backend() -> Result<&'static dyn TranslationBackend, translation_core::Transl
 }
 
 fn select_backend() -> Result<Box<dyn TranslationBackend>, translation_core::TranslationError> {
-    if std::env::var_os(BACKEND_ENV_VAR).is_some() {
-        // An explicitly configured backend must not silently fall back.
-        return Ok(Box::new(DynamicBackend::discover()?));
-    }
-    Ok(match DynamicBackend::discover() {
-        Ok(dynamic) => Box::new(dynamic),
-        Err(_) => Box::new(ReferenceBackend::new()),
-    })
+    Ok(Box::new(HybridBackend::discover()?))
 }
 
 /// # Safety
@@ -239,16 +233,32 @@ pub unsafe extern "C" fn oem_nb_get_trampoline(
             return std::ptr::null_mut();
         }
     };
-    let executable = match ExecutableCode::from_code(block.code()) {
-        Ok(executable) => executable,
-        Err(error) => {
-            set_last_error(format!("getTrampoline: executable memory: {error}"));
-            return std::ptr::null_mut();
+    let (executable, execution_plan) = if let Some(plan) = block.execution_plan().cloned() {
+        match crate::abi_bridge::create_trampoline(plan) {
+            Ok((executable, plan)) => (executable, Some(plan)),
+            Err(error) => {
+                set_last_error(format!("getTrampoline: executable memory: {error}"));
+                return std::ptr::null_mut();
+            }
         }
+    } else if let Some(code) = block.code() {
+        match ExecutableCode::from_code(code) {
+            Ok(executable) => (executable, None),
+            Err(error) => {
+                set_last_error(format!("getTrampoline: executable memory: {error}"));
+                return std::ptr::null_mut();
+            }
+        }
+    } else {
+        set_last_error("getTrampoline: backend returned no executable representation");
+        return std::ptr::null_mut();
     };
 
     let trampoline = executable.as_ptr() as usize;
     state.executable.push(executable);
+    if let Some(plan) = execution_plan {
+        state.execution_plans.push(plan);
+    }
     state.trampolines.insert((id, name.to_owned()), trampoline);
     trampoline as *mut c_void
 }

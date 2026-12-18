@@ -1,18 +1,20 @@
 //! Pluggable translation backends.
 //!
-//! A backend turns ARM64 function bytes into x86_64 machine code. Two
-//! implementations are provided:
+//! A backend turns ARM64 function bytes into a native x86_64 block or an
+//! executable reference plan. Two implementations are provided:
 //!
 //! - [`ReferenceBackend`] decodes and translates the documented minimal
 //!   ARM64 subset in-process. It is deterministic and always available.
-//! - [`DynamicBackend`] delegates to an external upstream backend through
-//!   `libloading` when a compatible library and adapter symbol are present.
+//! - [`DynamicBackend`] delegates to an external backend through `libloading`
+//!   when a compatible library and adapter symbol are present.
 //!   It reports [`TranslationError::BackendUnavailable`] otherwise.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::arm64;
 use crate::error::TranslationError;
+use crate::executor::ExecutionPlan;
 use crate::x86_64;
 
 /// The input of a translation request.
@@ -26,27 +28,54 @@ pub struct TranslationRequest<'a> {
     pub guest_address: u64,
 }
 
-/// Translated x86_64 machine code for one function.
+/// A native x86_64 block or a bounded ARM64 execution plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslatedBlock {
-    code: Vec<u8>,
+    representation: TranslatedRepresentation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TranslatedRepresentation {
+    X86_64(Vec<u8>),
+    Interpreted(Arc<ExecutionPlan>),
 }
 
 impl TranslatedBlock {
     pub fn new(code: Vec<u8>) -> Self {
-        Self { code }
+        Self {
+            representation: TranslatedRepresentation::X86_64(code),
+        }
     }
 
-    pub fn code(&self) -> &[u8] {
-        &self.code
+    pub fn interpreted(execution_plan: Arc<ExecutionPlan>) -> Self {
+        Self {
+            representation: TranslatedRepresentation::Interpreted(execution_plan),
+        }
     }
 
-    pub fn into_code(self) -> Vec<u8> {
-        self.code
+    pub fn code(&self) -> Option<&[u8]> {
+        match &self.representation {
+            TranslatedRepresentation::X86_64(code) => Some(code),
+            TranslatedRepresentation::Interpreted(_) => None,
+        }
+    }
+
+    pub fn into_code(self) -> Option<Vec<u8>> {
+        match self.representation {
+            TranslatedRepresentation::X86_64(code) => Some(code),
+            TranslatedRepresentation::Interpreted(_) => None,
+        }
+    }
+
+    pub fn execution_plan(&self) -> Option<&Arc<ExecutionPlan>> {
+        match &self.representation {
+            TranslatedRepresentation::X86_64(_) => None,
+            TranslatedRepresentation::Interpreted(plan) => Some(plan),
+        }
     }
 }
 
-/// A pluggable ARM64-to-x86_64 translation backend.
+/// A pluggable ARM64-to-x86_64 execution backend.
 ///
 /// Implementations must be usable from multiple threads at once: the
 /// `NativeBridge` may translate trampolines concurrently.
@@ -54,7 +83,7 @@ pub trait TranslationBackend: Send + Sync {
     /// Stable identifier of the backend, used in diagnostics and cache keys.
     fn name(&self) -> &str;
 
-    /// Translate one ARM64 function into x86_64 code.
+    /// Prepare one ARM64 function for native or interpreted execution.
     fn translate(
         &self,
         request: &TranslationRequest<'_>,
@@ -92,17 +121,38 @@ impl TranslationBackend for ReferenceBackend {
         }
 
         let mut output = Vec::new();
+        let mut native_subset = true;
         for (index, chunk) in request.code.chunks_exact(4).enumerate() {
             let offset = index * 4;
             let word = u32::from_le_bytes(chunk.try_into().expect("four-byte instruction"));
             let instruction = arm64::decode(word, offset)?;
+            if !can_emit_native(instruction) {
+                native_subset = false;
+                break;
+            }
             x86_64::emit(&mut output, instruction, offset)?;
             if instruction == arm64::Arm64Instruction::Return {
                 return Ok(TranslatedBlock::new(output));
             }
         }
 
-        Err(TranslationError::MissingReturn)
+        if native_subset {
+            return Err(TranslationError::MissingReturn);
+        }
+        Ok(TranslatedBlock::interpreted(Arc::new(
+            ExecutionPlan::compile(request.code)?,
+        )))
+    }
+}
+
+fn can_emit_native(instruction: arm64::Arm64Instruction) -> bool {
+    match instruction {
+        arm64::Arm64Instruction::Add { rd, rn, rm }
+        | arm64::Arm64Instruction::Sub { rd, rn, rm } => rd < 6 && rn < 6 && rm < 6,
+        arm64::Arm64Instruction::MovRegister { rd, rm } => rd < 6 && rm < 6,
+        arm64::Arm64Instruction::MovImmediate { rd, .. } => rd < 6,
+        arm64::Arm64Instruction::Return => true,
+        _ => false,
     }
 }
 
@@ -214,6 +264,75 @@ impl DynamicBackend {
     }
 }
 
+/// Reference-first backend that delegates unsupported instructions to an
+/// optional external adapter discovered during initialization.
+pub struct HybridBackend {
+    reference: ReferenceBackend,
+    external: Option<Box<dyn TranslationBackend>>,
+}
+
+impl std::fmt::Debug for HybridBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HybridBackend")
+            .field(
+                "external",
+                &self.external.as_ref().map(|backend| backend.name()),
+            )
+            .finish()
+    }
+}
+
+impl HybridBackend {
+    /// Probe the configured or conventional library names once.
+    pub fn discover() -> Result<Self, TranslationError> {
+        let external = if std::env::var_os(BACKEND_ENV_VAR).is_some() {
+            Some(Box::new(DynamicBackend::discover()?) as Box<dyn TranslationBackend>)
+        } else {
+            DynamicBackend::discover()
+                .ok()
+                .map(|backend| Box::new(backend) as Box<dyn TranslationBackend>)
+        };
+        Ok(Self {
+            reference: ReferenceBackend::new(),
+            external,
+        })
+    }
+
+    /// Build a hybrid backend with a known optional dynamic backend.
+    pub fn with_external(external: Option<Box<dyn TranslationBackend>>) -> Self {
+        Self {
+            reference: ReferenceBackend::new(),
+            external,
+        }
+    }
+}
+
+impl TranslationBackend for HybridBackend {
+    fn name(&self) -> &str {
+        "hybrid-reference"
+    }
+
+    fn translate(
+        &self,
+        request: &TranslationRequest<'_>,
+    ) -> Result<TranslatedBlock, TranslationError> {
+        match self.reference.translate(request) {
+            Ok(block) => Ok(block),
+            Err(reference_error) => {
+                let Some(external) = &self.external else {
+                    return Err(reference_error);
+                };
+                match external.translate(request) {
+                    Ok(block) => Ok(block),
+                    Err(TranslationError::BackendRejected { .. }) => Err(reference_error),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+}
+
 impl TranslationBackend for DynamicBackend {
     fn name(&self) -> &str {
         &self.name
@@ -262,6 +381,31 @@ impl TranslationBackend for DynamicBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubExternal {
+        calls: Arc<AtomicUsize>,
+        reject: bool,
+    }
+
+    impl TranslationBackend for StubExternal {
+        fn name(&self) -> &str {
+            "stub-external"
+        }
+
+        fn translate(
+            &self,
+            _request: &TranslationRequest<'_>,
+        ) -> Result<TranslatedBlock, TranslationError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if self.reject {
+                Err(TranslationError::BackendRejected { status: 1 })
+            } else {
+                Ok(TranslatedBlock::new(vec![0xc3]))
+            }
+        }
+    }
 
     #[test]
     fn reference_backend_translates_the_subset() {
@@ -273,7 +417,7 @@ mod tests {
                 guest_address: 0x1000,
             })
             .unwrap();
-        assert!(!block.code().is_empty());
+        assert!(!block.code().unwrap().is_empty());
         assert_eq!(backend.name(), "reference-arm64-subset");
     }
 
@@ -309,5 +453,66 @@ mod tests {
     fn dynamic_backend_reports_a_missing_library() {
         let error = DynamicBackend::load("/nonexistent/libberberis_arm64.so").unwrap_err();
         assert!(matches!(error, TranslationError::BackendUnavailable { .. }));
+    }
+
+    #[test]
+    fn hybrid_executes_the_reference_subset_without_an_external_backend() {
+        let backend = HybridBackend::with_external(None);
+        let block = backend
+            .translate(&TranslationRequest {
+                code: &[
+                    0x40, 0x05, 0x80, 0xd2, // movz x0, #42
+                    0xc0, 0x03, 0x5f, 0xd6, // ret
+                ],
+                guest_address: 0,
+            })
+            .unwrap();
+        assert!(block.execution_plan().is_none());
+        assert_eq!(backend.name(), "hybrid-reference");
+    }
+
+    #[test]
+    fn hybrid_delegates_reference_rejections_to_external_backend() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let external = Box::new(StubExternal {
+            calls: Arc::clone(&calls),
+            reject: false,
+        });
+        let backend = HybridBackend::with_external(Some(external));
+        let block = backend
+            .translate(&TranslationRequest {
+                code: &[
+                    0x00, 0x7c, 0x01, 0x9b, // mul x0, x0, x1
+                    0xc0, 0x03, 0x5f, 0xd6, // ret
+                ],
+                guest_address: 0,
+            })
+            .unwrap();
+        assert_eq!(block.code(), Some(&[0xc3][..]));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn hybrid_returns_the_reference_error_if_external_rejects_too() {
+        let backend = HybridBackend::with_external(Some(Box::new(StubExternal {
+            calls: Arc::new(AtomicUsize::new(0)),
+            reject: true,
+        })));
+        let error = backend
+            .translate(&TranslationRequest {
+                code: &[
+                    0x00, 0x7c, 0x01, 0x9b, // mul x0, x0, x1
+                    0xc0, 0x03, 0x5f, 0xd6, // ret
+                ],
+                guest_address: 0,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            TranslationError::UnsupportedInstruction {
+                word: 0x9b01_7c00,
+                offset: 0
+            }
+        ));
     }
 }

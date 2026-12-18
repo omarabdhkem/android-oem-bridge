@@ -11,6 +11,7 @@
 use std::ffi::{c_char, c_int};
 
 pub mod abi;
+pub mod abi_bridge;
 pub mod elf;
 pub mod native_bridge;
 

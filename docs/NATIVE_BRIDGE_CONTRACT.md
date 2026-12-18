@@ -1,6 +1,6 @@
 # NativeBridgeItf ABI contract
 
-Status: **v0.3.0-alpha proof of concept.** This document specifies the
+Status: **v0.4.0-alpha proof of concept.** This document specifies the
 interface implemented by `crates/proxy-bridge` against the Android
 `NativeBridge` contract, the translation-backend contract in
 `crates/translation-core`, and the exact boundaries of what is and is not
@@ -8,9 +8,9 @@ supported.
 
 The PoC is a correctness-first foundation, not a production security
 boundary. It proves that an ARM64 shared object can be loaded through the
-official `NativeBridgeItf` entry points, that a function can be translated on
-the x86_64 host, and that the resulting trampoline executes with the expected
-result.
+official `NativeBridgeItf` entry points, that supported functions can be
+executed by the x86_64 reference path, and that the resulting trampoline
+returns the expected result.
 
 ## 1. ABI versions
 
@@ -87,17 +87,19 @@ the C object only holds the interface table.
     non-UTF-8 value, or a `NULL` instruction set fails with `false` and sets
     `getError`.
   - Idempotent: repeated calls return `true`. Concurrent calls are safe.
-  - Selects the translation backend once: an explicitly configured external
-    backend (`OEM_TRANSLATION_BACKEND`) must load successfully, otherwise
-    initialization fails; when no external backend is present, the built-in
-    reference backend is selected.
+  - Selects a hybrid backend once. The built-in reference subset is tried
+    first; unsupported instructions are delegated to a discovered external
+    adapter. An explicitly configured external backend
+    (`OEM_TRANSLATION_BACKEND`) must load successfully, otherwise
+    initialization fails.
   - `runtime_callbacks` and `private_dir` may be `NULL` and are ignored.
 - **`loadLibrary(libpath, flag)`** parses the guest ELF and returns an opaque
   handle, or `NULL` with `getError` set. `flag` (RTLD options) is ignored:
   the guest image is loaded by this bridge, not by the host dynamic linker.
 - **`getTrampoline(handle, name, shorty, len)`** resolves `name` in the
-  loaded image, translates the function, seals the x86_64 code in W^X memory,
-  and returns its entry address. Results are cached per `(handle, name)`;
+  loaded image, compiles a direct x86_64 block for the original linear subset
+  or an x86_64 ABI entry stub for an interpreted execution plan, seals the
+  result in W^X memory, and returns its entry address. Results are cached per `(handle, name)`;
   repeated calls return the same pointer. `shorty`/`len` are accepted for ABI
   compatibility and ignored by the reference backend. Failure returns
   `NULL` and sets `getError`.
@@ -205,32 +207,46 @@ pub struct TranslationRequest<'a> {
 Backends must be thread-safe. Errors are explicit:
 `UnsupportedInstruction { word, offset }`, `UnsupportedRegister
 { register, offset }`, `TruncatedInstruction`, `MissingReturn`, `EmptyInput`,
-`BackendUnavailable`, `BackendRejected`, and `BackendFailure`.
+`InvalidBranchTarget`, `StepBudgetExceeded`, `MemoryOutOfBounds`,
+`InvalidMemoryRegion`, `OverlappingMemoryRegion`, `BackendUnavailable`,
+`BackendRejected`, and `BackendFailure`.
 
 ### Built-in reference backend
 
-`ReferenceBackend` (`"reference-arm64-subset"`) decodes and translates this
-strict subset, using only registers `X0..X7`:
+`ReferenceBackend` (`"reference-arm64-subset"`) preserves the direct x86_64
+path for the original straight-line subset and interprets the expanded
+instruction forms with a one-million-step ceiling. The supported register
+set is `X0..X7`, `X29`, `X30`, and SP for the explicitly described stack forms.
 
-| Instruction | Encoding notes | x86_64 lowering |
-| --- | --- | --- |
-| `ADD Xd, Xn, Xm` | 64-bit, shifted register, `LSL #0`, `S=0` | `add`/`mov`+`add` |
-| `SUB Xd, Xn, Xm` | 64-bit, shifted register, `LSL #0`, `S=0` | `sub`/`mov`+`sub` |
-| `MOV Xd, Xm` | `ORR Xd, XZR, Xm` alias | `mov` |
-| `MOVZ Xd, #imm16` | `LSL #0` | `mov r64, imm64` |
-| `RET` | `RET X30` only | `mov rax, rdi; ret` |
+| Instruction family | Supported forms |
+| --- | --- |
+| Arithmetic | `ADD`/`SUB` shifted-register with `LSL`/`LSR`/`ASR`, immediate `ADD`/`SUB` (including SP adjustment), and `CMP` register/immediate |
+| Control flow | `B`, `B.cond` (`EQ`, `NE`, `CS`, `CC`, `LT`, `LE`, `GT`, `GE`), `CBZ`, `CBNZ`, `BL`, and `RET X30`; branch targets must remain inside the function |
+| Bitwise and shifts | `AND`, `ORR`, `EOR`, immediate `LSL`/`LSR`/`ASR`, and variable `LSL`/`LSR` |
+| Memory and stack | 64-bit immediate-offset `LDR`/`STR`, unscaled offset/pre/post-index `LDR`/`STR`, and 64-bit `STP`/`LDP` offset/pre/post-index |
+| Move and return | `MOV` register alias, `MOVZ #imm16` (`LSL #0`), and `RET X30` |
 
-Guest `X0..X7` map to System V argument registers
-`RDI, RSI, RDX, RCX, R8, R9, R10, R11`. The function result is guest `X0`,
-returned in `RAX`. Anything else (other instructions, shift amounts, flag
-variants, registers `X8..X30`, `RET Xn` for `n != 30`) is rejected. There
-are no unverified performance claims: the reference backend is a correctness
-oracle, not an optimizing translator.
+`CMP` updates NZCV. Guest X0-X5 are marshalled from System V `RDI, RSI,
+RDX, RCX, R8, R9`; X6-X30 start at zero and the guest stack pointer refers
+to a private virtual stack. Results in X0 return through RAX. The executor
+uses bounds-checked Rust byte regions for guest loads/stores and never treats
+a guest address as a host pointer. The Rust-only `with_guest_memory` helper
+seeds mapped regions for tests; the NativeBridge ABI does not yet expose a
+general guest-memory mapping callback.
+
+The original direct x86_64 emitter remains limited to straight-line integer
+functions over X0-X5 so every incoming guest register has a corresponding
+System V argument register. X6/X7 are zero-initialized in interpreter mode.
+Unsupported instructions are delegated by
+`HybridBackend` to the optional external adapter. There are no unverified
+performance claims: the reference path is a correctness oracle, not an
+optimizing translator.
 
 ### External backend delegation
 
-`DynamicBackend` uses `libloading` to open an upstream backend when one is
-present:
+`HybridBackend` probes `DynamicBackend` during initialization. It uses the
+reference executor for supported forms and delegates a reference-decoder
+rejection to the dynamic adapter when present:
 
 - explicit selection: `OEM_TRANSLATION_BACKEND=/path/to/library.so`
   (a configured library that fails to load fails initialization);
@@ -251,9 +267,10 @@ int32_t oem_translate_function_v1(const uint8_t* arm64_code,
 
 Return `0` on success (writes code and length), `1` when the input is outside
 the backend's subset, any other value for an internal failure. The output
-buffer is 1 MiB. A missing library or symbol yields
-`TranslationError::BackendUnavailable`; the bridge then falls back to the
-reference backend unless the library was explicitly configured.
+buffer is 1 MiB. A missing library or symbol yields `TranslationError::BackendUnavailable`.
+With no explicitly configured path, the bridge runs the reference backend
+standalone. When an adapter is available but rejects an instruction, the
+reference rejection is returned to the caller.
 
 The real Berberis/Digitalis projects do not export this adapter ABI; this
 workspace does not build, link, or integrate them. The adapter is the
@@ -290,12 +307,22 @@ The end-to-end test `crates/proxy-bridge/tests/e2e_native_bridge.rs`:
 6. asserts trampoline caching, clean `UnsupportedInstruction` failure for
    `mul`, failure for a missing symbol, and `unloadLibrary` semantics.
 
+`crates/proxy-bridge/tests/e2e_v04_algorithms.rs` constructs ELF64
+`ET_DYN`/`EM_AARCH64` fixtures containing actual A64 instruction words,
+loads them through `NativeBridgeItf`, and checks iterative Fibonacci, array
+sum, bitwise mixing, stack saves/restores, nested `BL`/`RET`, immediate
+`LDR`/`STR`, and six-argument calls against Rust results. The array fixture
+uses the Rust-only memory-scope helper to map guest virtual data.
+
 ## 10. Explicit non-goals
 
-- Production sandboxing or a security boundary between guest and host.
+- A production sandbox or a complete security boundary between guest and host.
 - Non-Unix hosts: the bridge uses Unix path and `mmap`/`mprotect`
   primitives (Android and Linux are the targets).
-- Full ARM64 (A64) support, NEON/SVE, system instructions, exceptions.
+- Full ARM64 (A64) support, register-offset memory forms, NEON/SVE, system
+  instructions, exceptions, and general register allocation.
+- A NativeBridge callback for mapping arbitrary guest memory. Current memory
+  integration tests seed virtual regions through the Rust test helper only.
 - Relocations, dependencies, TLS, constructors, JNI, or namespace isolation.
 - ART integration, APK/ART runtime behavior, or signal handling.
 - Performance claims. Only correctness is measured.

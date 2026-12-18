@@ -20,6 +20,21 @@ pub enum TranslationError {
     /// The input was empty.
     #[error("ARM64 input is empty")]
     EmptyInput,
+    /// A branch resolved outside the current function or to a misaligned PC.
+    #[error("invalid ARM64 branch target 0x{target:x}")]
+    InvalidBranchTarget { target: i64 },
+    /// The reference executor exhausted the caller-provided instruction budget.
+    #[error("ARM64 execution exceeded max_steps={max_steps}")]
+    StepBudgetExceeded { max_steps: usize },
+    /// A guest load/store fell outside every mapped virtual-memory region.
+    #[error("guest memory access out of bounds at 0x{address:x} for {width} byte(s)")]
+    MemoryOutOfBounds { address: u64, width: usize },
+    /// A virtual memory region has an invalid or overflowing range.
+    #[error("invalid guest memory region at 0x{base:x} with size {size}")]
+    InvalidMemoryRegion { base: u64, size: usize },
+    /// Two guest virtual-memory regions overlap.
+    #[error("guest memory regions overlap at 0x{address:x}")]
+    OverlappingMemoryRegion { address: u64 },
     /// No translation backend could be loaded.
     #[error("translation backend unavailable: {reason}")]
     BackendUnavailable { reason: String },

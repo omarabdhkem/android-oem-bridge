@@ -43,7 +43,7 @@ pub(crate) fn emit(
     offset: usize,
 ) -> Result<(), TranslationError> {
     match instruction {
-        Arm64Instruction::Add { rd, rn, rm } => {
+        Arm64Instruction::Add { rd, rn, rm, .. } => {
             let destination = guest_register(rd, offset)?;
             let left = guest_register(rn, offset)?;
             let right = guest_register(rm, offset)?;
@@ -56,7 +56,7 @@ pub(crate) fn emit(
                 add_reg64(code, destination, right);
             }
         }
-        Arm64Instruction::Sub { rd, rn, rm } => {
+        Arm64Instruction::Sub { rd, rn, rm, .. } => {
             let destination = guest_register(rd, offset)?;
             let left = guest_register(rn, offset)?;
             let right = guest_register(rm, offset)?;
@@ -80,6 +80,11 @@ pub(crate) fn emit(
         Arm64Instruction::Return => {
             mov_reg64(code, RAX, RDI);
             code.push(0xc3); // ret
+        }
+        _ => {
+            return Err(TranslationError::BackendFailure {
+                reason: "instruction requires the reference executor".into(),
+            });
         }
     }
     Ok(())
